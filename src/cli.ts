@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { join, basename } from "node:path";
 import { appendFileSync, existsSync, realpathSync } from "node:fs";
+import { Worker } from "node:worker_threads";
 import {
   findByTopicRanked,
   getRecent,
@@ -17,9 +18,24 @@ const DB_PATH = join(homedir(), ".momento", "index.db");
 // quietly instead of hanging. It cannot guard the database phase — node:sqlite
 // is synchronous and Node exposes no statement interrupt, so a timer callback
 // cannot run while a query is executing. BUDGET_MS checks only skip optional
-// work between statements. The configured run-hook.py supervisor enforces the
-// process deadline; direct CLI invocations do not have a hard database deadline.
+// work between statements. The hard database deadline is startWatchdog below.
 const STDIN_TIMEOUT_MS = 200;
+// Hard wall-clock limit on the database phase. A blocked main thread cannot
+// run a timer, so a worker thread kills the process instead. This holds even
+// when no supervisor is present or the supervisor itself was killed, which
+// used to leave a runaway query spinning as an orphan and pinning the WAL.
+// The database is opened read-only, so SIGKILL cannot corrupt it. 0 disables.
+const parsedHardDeadline = Number(process.env.MOMENTO_INJECT_HARD_DEADLINE_MS ?? "5000");
+const HARD_DEADLINE_MS = Number.isFinite(parsedHardDeadline) ? Math.max(0, parsedHardDeadline) : 5000;
+function startWatchdog(): void {
+  if (HARD_DEADLINE_MS === 0) return;
+  const worker = new Worker(
+    `const { workerData } = require("node:worker_threads");
+     setTimeout(() => process.kill(workerData.pid, "SIGKILL"), workerData.ms);`,
+    { eval: true, workerData: { pid: process.pid, ms: HARD_DEADLINE_MS } },
+  );
+  worker.unref();
+}
 // Total wall-clock the hook allows itself before it stops doing optional
 // per-hit refinement and emits what it already has. The external hook timeout
 // must exceed the supervisor's deadline, so timeout failures are reported.
@@ -492,6 +508,7 @@ async function main(): Promise<void> {
   };
 
   if (cursorSessionStart) {
+    startWatchdog();
     const db = new DatabaseSync(DB_PATH, { readOnly: true });
     db.exec("PRAGMA busy_timeout = 50");
     try {
@@ -542,6 +559,7 @@ async function main(): Promise<void> {
   }
   const tokens = meaningfulTokens(prompt);
 
+  startWatchdog();
   const db = new DatabaseSync(DB_PATH, { readOnly: true });
   // Fail open and fast. WAL readers are not blocked by the indexer's writes,
   // and a 18k-iteration probe against this DB returned zero SQLITE_BUSY, so a

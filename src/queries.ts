@@ -185,8 +185,30 @@ const FTS_STOPWORDS = new Set([
   "use", "was", "what", "with", "you", "your",
 ]);
 
+// Upper bound on the terms one FTS query may carry. The OR fallback ranks every
+// row matching any term, so its cost grows with the term count: on a 1.5 GB
+// index 160 words took 15 s, and a pasted multi-thousand-word prompt ran for
+// hours. Queries at or under the cap are passed through untouched.
+const parsedMaxQueryTerms = Number(process.env.MOMENTO_MAX_QUERY_TERMS ?? "24");
+const MAX_QUERY_TERMS = Number.isFinite(parsedMaxQueryTerms)
+  ? Math.max(1, Math.trunc(parsedMaxQueryTerms))
+  : 24;
+
 function ftsTokens(q: string): string[] {
-  return q.replace(FTS_SAFE, " ").trim().split(/\s+/).filter(Boolean);
+  const tokens = q.replace(FTS_SAFE, " ").trim().split(/\s+/).filter(Boolean);
+  if (tokens.length <= MAX_QUERY_TERMS) return tokens;
+  // Over the cap: keep the first distinct rare terms. Stopwords match nearly
+  // every row, so they add cost without adding signal.
+  const seen = new Set<string>();
+  const rare: string[] = [];
+  for (const t of tokens) {
+    const key = t.toLowerCase();
+    if (t.length <= 1 || FTS_STOPWORDS.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    rare.push(t);
+    if (rare.length === MAX_QUERY_TERMS) break;
+  }
+  return rare.length > 0 ? rare : tokens.slice(0, MAX_QUERY_TERMS);
 }
 
 // AND query over rare (non-stopword, >1 char) tokens. Returns empty string
